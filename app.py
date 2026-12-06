@@ -6,28 +6,16 @@ import os
 import threading
 
 # --- РЕГУЛЯРКИ ---
-
-# 1. ПАСПОРТ (ищем 10 цифр или формат ХХ ХХ ХХХХХХ) в пределах 20 символов после слова "Документ" или "Паспорт".
-# .*? означает "любые символы (включая буквы ПС, пробелы, слэши) до тех пор, пока не найдем цифры"
 PASSPORT_STRICT_RE = re.compile(
-    r"(?i)(Документ|Паспорт|ПАСПОРТ)[^\d]{0,20}([4-6|8]\d{9}|\d{2}\s?\d{2}\s?\d{6})"
+    r"(?i)(Документ|Паспорт|ПАСПОРТ|ПС)[^\d]{0,20}([4-6|8]\d{9}|\d{2}\s?\d{2}\s?\d{6})"
 )
-
-# 2. ЧЛП
 CHLP_RE = re.compile(r"(?i)(ЧЛП|членск\w*\s+билет\w*)[\s:\-]*(\d{8,10})")
-
-# 3. ДАТА РОЖДЕНИЯ
-# 3.1 Формат DOB
 DOB_SHORT_RE = re.compile(r"(?i)(DOB)(\d{2}[A-Z]{3}\d{2,4})")
-# 3.2 Рядом со словом "Дата рождения"
 BIRTH_CONTEXT_RE = re.compile(
     r"(?i)(дата\s*рожд\w*|дата\s*р\.|д\.?\s*р\.?|родил\w*|birth\w*)[\s:]*"
     r"(\d{1,2}[./-]\d{1,2}[./-]\d{2,4}|\d{1,2}\s+[А-Яа-яЁёA-Za-z]+\s+\d{2,4})"
 )
-# 3.3 РЖД формат. Заменили \s+ на .{0,5} чтобы поймать переносы строк и невидимые символы перед RUS
 RZD_DATE_RE = re.compile(r"\b(\d{1,2}[./-]\d{1,2}[./-]\d{4}).{0,5}RUS\b")
-
-# 4. ТЕЛЕФОН
 PHONE_RE = re.compile(r"(\+7|8)[\s\-\(]*\d{3}[\s\-\)]*\d{3}[\s\-]*\d{2}[\s\-]*\d{2}")
 
 def process_files():
@@ -54,51 +42,70 @@ def process_files():
             try:
                 doc = pymupdf.open(in_path)
                 for page in doc:
-                    text = page.get_text()
-                    if not text.strip(): continue
-
-                    # 1. ПАСПОРТ
-                    for m in PASSPORT_STRICT_RE.finditer(text):
+                    text = page.get_text("dict")  # Получаем структуру текста (с блоками и шрифтами)
+                    
+                    # 1. ПАСПОРТ (10 цифр, оставляем 4)
+                    for m in PASSPORT_STRICT_RE.finditer(page.get_text()):
                         original_num = m.group(2)
                         digits = re.sub(r"\D", "", original_num)
-                        replacement = "******" + digits[-4:] if len(digits) >= 4 else "[ПАСПОРТ]"
+                        if len(digits) < 4: continue
                         
-                        for rect in page.search_for(original_num):
-                            page.add_redact_annot(rect, text=replacement, fontsize=7, fill=(0, 0, 0), text_color=(1, 1, 1))
-
-                    # 2. ЧЛП
-                    for m in CHLP_RE.finditer(text):
+                        # Ищем этот текст в блоках, чтобы узнать его координаты и шрифт
+                        for block in text["blocks"]:
+                            if "lines" not in block: continue
+                            for line in block["lines"]:
+                                for span in line["spans"]:
+                                    if original_num in span["text"]:
+                                        rect = pymupdf.Rect(span["bbox"])
+                                        font_size = span["size"]
+                                        font_name = span["font"]
+                                        
+                                        # 1. Стираем полностью (без заливки)
+                                        page.add_redact_annot(rect, fill=None)
+                                        # 2. Вставляем последние 4 цифры
+                                        # Считаем примерную ширину для 6 стертых цифр
+                                        x_start = rect.x0 + (rect.width * 0.6) 
+                                        page.insert_text(
+                                            (x_start, rect.y1 - (font_size * 0.2)), 
+                                            digits[-4:], 
+                                            fontsize=font_size, 
+                                            fontname=font_name
+                                        )
+                    
+                    # 2. ЧЛП (9 цифр, оставляем 4)
+                    for m in CHLP_RE.finditer(page.get_text()):
                         chlp_num = m.group(2)
                         digits = re.sub(r"\D", "", chlp_num)
-                        replacement = "******" + digits[-4:] if len(digits) >= 4 else "[ЧЛП]"
-                        for rect in page.search_for(chlp_num):
-                            page.add_redact_annot(rect, text=replacement, fontsize=7, fill=(0, 0, 0), text_color=(1, 1, 1))
+                        if len(digits) < 4: continue
+                        for block in text["blocks"]:
+                            if "lines" not in block: continue
+                            for line in block["lines"]:
+                                for span in line["spans"]:
+                                    if chlp_num in span["text"]:
+                                        rect = pymupdf.Rect(span["bbox"])
+                                        page.add_redact_annot(rect, fill=None)
+                                        x_start = rect.x0 + (rect.width * 0.5)
+                                        page.insert_text(
+                                            (x_start, rect.y1 - (span["size"] * 0.2)), 
+                                            digits[-4:], 
+                                            fontsize=span["size"], 
+                                            fontname=span["font"]
+                                        )
 
-                    # 3.1 ДАТА РОЖДЕНИЯ (DOB)
-                    for m in DOB_SHORT_RE.finditer(text):
-                        dob_str = m.group(2)
-                        for rect in page.search_for(dob_str):
-                            page.add_redact_annot(rect, text="[Д.Р.]", fontsize=7, fill=(0, 0, 0), text_color=(1, 1, 1))
-
-                    # 3.2 ДАТА РОЖДЕНИЯ (рядом со словом)
-                    for m in BIRTH_CONTEXT_RE.finditer(text):
-                        date_str = m.group(2)
-                        for rect in page.search_for(date_str):
-                            page.add_redact_annot(rect, text="[Д.Р.]", fontsize=7, fill=(0, 0, 0), text_color=(1, 1, 1))
-
-                    # 3.3 ДАТА РОЖДЕНИЯ (РЖД формат)
-                    for m in RZD_DATE_RE.finditer(text):
-                        date_str = m.group(1)
-                        for rect in page.search_for(date_str):
-                            page.add_redact_annot(rect, text="[Д.Р.]", fontsize=7, fill=(0, 0, 0), text_color=(1, 1, 1))
-
-                    # 4. ТЕЛЕФОН
-                    for m in PHONE_RE.finditer(text):
+                    # 3. Даты (удаляем полностью, без вставки)
+                    for regex in [DOB_SHORT_RE, BIRTH_CONTEXT_RE, RZD_DATE_RE]:
+                        for m in regex.finditer(page.get_text()):
+                            val = m.group(2) if len(m.groups()) > 1 else m.group(1)
+                            for rect in page.search_for(val):
+                                page.add_redact_annot(rect, fill=None) # Удалить без плашки
+                                
+                    # 4. Телефон (удаляем полностью)
+                    for m in PHONE_RE.finditer(page.get_text()):
                         for rect in page.search_for(m.group()):
-                            page.add_redact_annot(rect, text="[ТЕЛ]", fontsize=7, fill=(0, 0, 0), text_color=(1, 1, 1))
+                            page.add_redact_annot(rect, fill=None)
 
-                    # 🔥 ФИЗИЧЕСКИ ВЫРЕЗАЕМ
-                    page.apply_redactions(images=pymupdf.PDF_REDACT_IMAGE_PIXELS)
+                    # 🔥 ПРИМЕНЯЕМ УДАЛЕНИЕ
+                    page.apply_redactions()
 
                 doc.save(out_path, garbage=4, deflate=True)
                 doc.close()
