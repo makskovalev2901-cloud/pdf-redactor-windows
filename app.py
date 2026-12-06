@@ -7,23 +7,27 @@ import threading
 
 # --- РЕГУЛЯРКИ ---
 
-# 1. ПАСПОРТ (10 цифр подряд) - оставляем 4 последние
-PASSPORT_RE = re.compile(r"\b\d{10}\b")
+# 1. ПАСПОРТ "В ЛОБ": Только если есть слово ПАСПОРТ/ДОКУМЕНТ
+PASSPORT_STRICT_RE = re.compile(
+    r"(?i)(Документ|Паспорт|ПАСПОРТ)[\s:\/]*(?:РФ)?[\s:\/]*(\d{10}|\d{2}\s?\d{2}\s?\d{6})"
+)
 
-# 2. ТЕЛЕФОН (разные форматы, включая 8-800 и +7)
-PHONE_RE = re.compile(r"(\+7|8)[\s\-\(]*\d{3}[\s\-\)]*\d{3}[\s\-]*\d{2}[\s\-]*\d{2}")
+# 2. ПАСПОРТ "БЕЗ СЛОВ": Ищем 10 цифр подряд (начиная с 4,5,6,8) или формат ХХ ХХ ХХХХХХ
+# Но исключаем случаи, если рядом стоят слова ИНН, билет, КПП
+PASSPORT_LOOSE_RE = re.compile(r"\b([4-6|8]\d{9}|\d{2}\s\d{2}\s\d{6})\b")
 
-# 3. ЧЛП (Номер членского билета) - ищем 9 цифр рядом со словом "ЧЛП"
+# 3. ЧЛП (Номер членского билета)
 CHLP_RE = re.compile(r"(?i)(ЧЛП|членск\w*\s+билет\w*)[\s:\-]*(\d{8,10})")
 
-# 4. ДАТА РОЖДЕНИЯ (Самый сложный момент)
-# 4.1 Формат DOB (как у Аэрофлота: DOB15DEC84)
+# 4. ДАТА РОЖДЕНИЯ
 DOB_SHORT_RE = re.compile(r"(?i)(DOB)(\d{2}[A-Z]{3}\d{2,4})")
-# 4.2 Дата рядом со словами "Дата рождения" (для тех, где написано словами)
 BIRTH_CONTEXT_RE = re.compile(
-    r"(?i)(дата\s*рожд\w*|дата\s*р\.|д\.?\s*р\.?|родил\w*|birth\w*)[\s:]*"
+    r"(?i)(дата\s*рожд\w*|дата\s*р\.|д\.?\s*р\.?|родил\w*|birth\w*|ПАСПОРТ\s*РФ)[\s:]*"
     r"(\d{1,2}[./-]\d{1,2}[./-]\d{2,4}|\d{1,2}\s+[А-Яа-яЁёA-Za-z]+\s+\d{2,4})"
 )
+
+# 5. ТЕЛЕФОН
+PHONE_RE = re.compile(r"(\+7|8)[\s\-\(]*\d{3}[\s\-\)]*\d{3}[\s\-]*\d{2}[\s\-]*\d{2}")
 
 def process_files():
     folder = filedialog.askdirectory(title="Выберите папку с PDF файлами")
@@ -52,37 +56,64 @@ def process_files():
                     text = page.get_text()
                     if not text.strip(): continue
 
-                    # 1. ПАСПОРТ (10 цифр)
-                    for m in PASSPORT_RE.finditer(text):
-                        original = m.group()
-                        digits = re.sub(r"\D", "", original)
-                        replacement = "******" + digits[-4:] if len(digits) >= 4 else "[ПАСПОРТ]"
-                        for rect in page.search_for(original):
-                            page.add_redact_annot(rect, text=replacement, fill=(0, 0, 0), text_color=(1, 1, 1))
+                    # Сначала собираем все найденные паспорта, чтобы не дублировать
+                    found_passports = set()
 
-                    # 2. ТЕЛЕФОН
-                    for m in PHONE_RE.finditer(text):
-                        for rect in page.search_for(m.group()):
-                            page.add_redact_annot(rect, text="[ТЕЛЕФОН]", fill=(0, 0, 0), text_color=(1, 1, 1))
+                    # 1. Строгий поиск паспорта (по слову)
+                    for m in PASSPORT_STRICT_RE.finditer(text):
+                        original_num = m.group(2)
+                        digits = re.sub(r"\D", "", original_num)
+                        if len(digits) >= 4:
+                            found_passports.add(original_num)
+                            replacement = "******" + digits[-4:]
+                            for rect in page.search_for(original_num):
+                                page.add_redact_annot(rect, text=replacement, fontsize=9, fill=(0, 0, 0), text_color=(1, 1, 1))
 
-                    # 3. ЧЛП
+                    # 2. Свободный поиск паспорта (без слов, но с защитой)
+                    for m in PASSPORT_LOOSE_RE.finditer(text):
+                        original_num = m.group(1)
+                        if original_num in found_passports:
+                            continue # Уже затерли выше
+                        
+                        # Проверяем контекст: не ИНН ли это и не билет ли
+                        # Берем 30 символов до и после найденного числа
+                        start = max(0, m.start() - 30)
+                        end = min(len(text), m.end() + 30)
+                        context = text[start:end].lower()
+
+                        # Если рядом есть ИНН, номер билета или КПП — пропускаем
+                        if any(word in context for word in ['инн', 'билет', 'кпп', 'итого', 'тариф', 'сбор']):
+                            continue
+
+                        digits = re.sub(r"\D", "", original_num)
+                        replacement = "******" + digits[-4:]
+                        for rect in page.search_for(original_num):
+                            page.add_redact_annot(rect, text=replacement, fontsize=9, fill=(0, 0, 0), text_color=(1, 1, 1))
+
+                    # 3. ЧЛП (Номер членского билета)
                     for m in CHLP_RE.finditer(text):
-                        # Берем только цифры (группа 2), чтобы не затереть само слово "ЧЛП"
                         chlp_num = m.group(2)
+                        digits = re.sub(r"\D", "", chlp_num)
+                        replacement = "******" + digits[-4:] if len(digits) >= 4 else "[ЧЛП]"
                         for rect in page.search_for(chlp_num):
-                            page.add_redact_annot(rect, text="[ЧЛП]", fill=(0, 0, 0), text_color=(1, 1, 1))
+                            page.add_redact_annot(rect, text=replacement, fontsize=9, fill=(0, 0, 0), text_color=(1, 1, 1))
 
-                    # 4.1 ДАТА РОЖДЕНИЯ (DOB...)
+                    # 4.1 ДАТА РОЖДЕНИЯ (DOB)
                     for m in DOB_SHORT_RE.finditer(text):
-                        dob_str = m.group(2) # Берем только дату (15DEC84)
+                        dob_str = m.group(2)
                         for rect in page.search_for(dob_str):
-                            page.add_redact_annot(rect, text="[ДАТА РОЖДЕНИЯ]", fill=(0, 0, 0), text_color=(1, 1, 1))
+                            page.add_redact_annot(rect, text="[Д.Р.]", fontsize=9, fill=(0, 0, 0), text_color=(1, 1, 1))
 
                     # 4.2 ДАТА РОЖДЕНИЯ (рядом со словом)
                     for m in BIRTH_CONTEXT_RE.finditer(text):
                         date_str = m.group(2)
                         for rect in page.search_for(date_str):
-                            page.add_redact_annot(rect, text="[ДАТА РОЖДЕНИЯ]", fill=(0, 0, 0), text_color=(1, 1, 1))
+                            page.add_redact_annot(rect, text="[Д.Р.]", fontsize=9, fill=(0, 0, 0), text_color=(1, 1, 1))
+
+                    # 5. ТЕЛЕФОН
+                    for m in PHONE_RE.finditer(text):
+                        for rect in page.search_for(m.group()):
+                            page.add_redact_annot(rect, text="[ТЕЛ]", fontsize=9, fill=(0, 0, 0), text_color=(1, 1, 1))
 
                     # 🔥 ФИЗИЧЕСКИ ВЫРЕЗАЕМ
                     page.apply_redactions(images=pymupdf.PDF_REDACT_IMAGE_PIXELS)
