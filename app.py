@@ -5,9 +5,6 @@ import re
 import os
 import threading
 
-def clean_text(text):
-    return re.sub(r'\s+', '', text)
-
 def process_s7(page, state):
     raw_dict = page.get_text("rawdict")
     for block in raw_dict["blocks"]:
@@ -15,13 +12,11 @@ def process_s7(page, state):
         for line in block["lines"]:
             for span in line["spans"]:
                 text = "".join([char["c"] for char in span["chars"]]).strip()
-                # Паспорт 10 цифр
                 if re.fullmatch(r"\d{10}", text):
                     chars = span["chars"]
                     if len(chars) >= 6:
                         rect = pymupdf.Rect(chars[0]["bbox"][0], chars[0]["bbox"][1], chars[5]["bbox"][2], chars[5]["bbox"][3])
                         page.add_redact_annot(rect, fill=None)
-                # ЧЛП 9 цифр
                 elif re.fullmatch(r"\d{9}", text):
                     chars = span["chars"]
                     if len(chars) >= 5:
@@ -31,15 +26,24 @@ def process_s7(page, state):
 def process_aeroflot(page, state):
     text = page.get_text()
     
-    # 1. Ищем паспорт (Документ: ...)
+    # 1. Паспорт (Документ: 6910437299) - ищем в основном блоке, оставляем 4 цифры
     for m in re.finditer(r"(?i)(Документ|Паспорт|ПАСПОРТ|ПС)[^\d]{0,20}(\d{10})", text):
         num = m.group(2)
+        state['seen_passports'].add(num) # Запоминаем
         for rect in page.search_for(num):
             chars_width = rect.width / 10.0
             redact_rect = pymupdf.Rect(rect.x0, rect.y0, rect.x0 + chars_width * 6, rect.y1)
             page.add_redact_annot(redact_rect, fill=None)
 
-    # 2. Комбинированная строка (P6910437299/DOB15DEC84/...)
+    # 2. Поиск дублей внизу (P/1234/00R или похожие)
+    # Оставляем 4 цифры в нижней строке
+    for m in re.finditer(r"P/(\d{4})/\d+", text):
+        dob_str = m.group(1)
+        for rect in page.search_for(dob_str):
+            # Не стираем, просто оставляем как есть, это уже 4 цифры
+            pass
+
+    # 3. Комбинированная строка (P6910437299/DOB15DEC84/...)
     for m in re.finditer(r"P(\d{10})/DOB(\d{2}[A-Z]{3}\d{2,4})", text):
         passport, dob = m.group(1), m.group(2)
         for rect in page.search_for(passport):
@@ -49,7 +53,7 @@ def process_aeroflot(page, state):
         for rect in page.search_for(dob):
             page.add_redact_annot(rect, fill=None)
             
-    # 3. Телефон
+    # 4. Телефон
     for m in re.finditer(r"(\+7|8)[\s\-\(]*\d{3}[\s\-\)]*\d{3}[\s\-]*\d{2}[\s\-]*\d{2}", text):
         for rect in page.search_for(m.group()):
             page.add_redact_annot(rect, fill=None)
@@ -57,7 +61,7 @@ def process_aeroflot(page, state):
 def process_rzd(page, state):
     text = page.get_text()
     
-    # 1. Паспорт (ПАСПОРТ РФ 6224 6219)
+    # 1. Паспорт (ПАСПОРТ РФ 6224 6219) - стираем первые 4 цифры (серию)
     for m in re.finditer(r"(?i)ПАСПОРТ\s*РФ[\s:]*(\d{4}\s?\d{6})", text):
         original_num = m.group(1)
         for rect in page.search_for(original_num):
@@ -65,15 +69,20 @@ def process_rzd(page, state):
             redact_rect = pymupdf.Rect(rect.x0, rect.y0, rect.x0 + chars_width * 4, rect.y1)
             page.add_redact_annot(redact_rect, fill=None)
 
-    # 2. Дата рождения
+    # 2. Дата рождения + RUS
     for m in re.finditer(r"\b(\d{1,2}[./-]\d{1,2}[./-]\d{4}).{0,5}RUS\b", text):
+        # Стираем дату
         for rect in page.search_for(m.group(1)):
+            page.add_redact_annot(rect, fill=None)
+        # Стираем RUS (если он отдельно)
+        for rect in page.search_for("RUS"):
             page.add_redact_annot(rect, fill=None)
             
     # 3. Боковушка (полностью удаляем вертикальный текст)
     for block in page.get_text("dict")["blocks"]:
         if "lines" not in block: continue
         for line in block["lines"]:
+            # Если текст вертикальный
             if line["dir"] == (0, -1) or line["dir"] == (0, 1):
                 for span in line["spans"]:
                     rect = pymupdf.Rect(span["bbox"])
@@ -82,23 +91,21 @@ def process_rzd(page, state):
 def process_alrosa(page, state):
     text = page.get_text()
     
-    # 1. Ищем паспорт (Документ: ПС3207491198) в верхней части
+    # 1. Сначала ищем паспорт в основном блоке "Документ" (оставляем 4 цифры)
     for m in re.finditer(r"(?i)(Документ|Паспорт|ПАСПОРТ|ПС)[^\d]{0,20}(\d{10})", text):
         num = m.group(2)
-        # Запоминаем, что этот паспорт мы уже обработали (оставили 4 цифры)
-        state['seen_passports'].add(num)
+        state['seen_passports'].add(num) # Запоминаем паспорт
         for rect in page.search_for(num):
             chars_width = rect.width / 10.0
             redact_rect = pymupdf.Rect(rect.x0, rect.y0, rect.x0 + chars_width * 6, rect.y1)
             page.add_redact_annot(redact_rect, fill=None)
 
-    # 2. Передаточные надписи (PSPT ПС/...)
-    # Если этот паспорт мы уже видели выше, то тут стираем его ПОЛНОСТЬЮ
+    # 2. Теперь ищем этот же паспорт в "Передаточных надписях" (PSPT ПС/...)
     for m in re.finditer(r"PSPT\s*ПС/(\d{10})/", text):
         passport_num = m.group(1)
         for rect in page.search_for(passport_num):
             if passport_num in state['seen_passports']:
-                # Стираем полностью
+                # Если в основном блоке уже оставили 4 цифры, тут стираем ПОЛНОСТЬЮ
                 page.add_redact_annot(rect, fill=None)
             else:
                 # Если не видели, оставляем 4 цифры
@@ -108,7 +115,7 @@ def process_alrosa(page, state):
 
 def process_generic(page, state):
     text = page.get_text()
-    # Ищем телефоны и даты
+    # Общие правила - только телефон и даты
     for m in re.finditer(r"(\+7|8)[\s\-\(]*\d{3}[\s\-\)]*\d{3}[\s\-]*\d{2}[\s\-]*\d{2}", text):
         for rect in page.search_for(m.group()):
             page.add_redact_annot(rect, fill=None)
@@ -174,7 +181,7 @@ def process_files():
     threading.Thread(target=worker, daemon=True).start()
 
 root = tk.Tk()
-root.title("PII Redactor (Smart)")
+root.title("PII Redactor (Final)")
 root.geometry("500x450")
 tk.Label(root, text="Умное обезличивание", font=("Arial", 14, "bold")).pack(pady=10)
 btn = tk.Button(root, text="Выбрать папку и обработать", font=("Arial", 12), bg="#4CAF50", fg="white", command=process_files)
