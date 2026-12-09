@@ -5,6 +5,114 @@ import re
 import os
 import threading
 
+def clean_text(text):
+    return re.sub(r'\s+', '', text)
+
+def process_s7(page, state):
+    raw_dict = page.get_text("rawdict")
+    for block in raw_dict["blocks"]:
+        if "lines" not in block: continue
+        for line in block["lines"]:
+            for span in line["spans"]:
+                text = "".join([char["c"] for char in span["chars"]]).strip()
+                # Паспорт 10 цифр
+                if re.fullmatch(r"\d{10}", text):
+                    chars = span["chars"]
+                    if len(chars) >= 6:
+                        rect = pymupdf.Rect(chars[0]["bbox"][0], chars[0]["bbox"][1], chars[5]["bbox"][2], chars[5]["bbox"][3])
+                        page.add_redact_annot(rect, fill=None)
+                # ЧЛП 9 цифр
+                elif re.fullmatch(r"\d{9}", text):
+                    chars = span["chars"]
+                    if len(chars) >= 5:
+                        rect = pymupdf.Rect(chars[0]["bbox"][0], chars[0]["bbox"][1], chars[4]["bbox"][2], chars[4]["bbox"][3])
+                        page.add_redact_annot(rect, fill=None)
+
+def process_aeroflot(page, state):
+    text = page.get_text()
+    
+    # 1. Ищем паспорт (Документ: ...)
+    for m in re.finditer(r"(?i)(Документ|Паспорт|ПАСПОРТ|ПС)[^\d]{0,20}(\d{10})", text):
+        num = m.group(2)
+        for rect in page.search_for(num):
+            chars_width = rect.width / 10.0
+            redact_rect = pymupdf.Rect(rect.x0, rect.y0, rect.x0 + chars_width * 6, rect.y1)
+            page.add_redact_annot(redact_rect, fill=None)
+
+    # 2. Комбинированная строка (P6910437299/DOB15DEC84/...)
+    for m in re.finditer(r"P(\d{10})/DOB(\d{2}[A-Z]{3}\d{2,4})", text):
+        passport, dob = m.group(1), m.group(2)
+        for rect in page.search_for(passport):
+            chars_width = rect.width / 10.0
+            redact_rect = pymupdf.Rect(rect.x0, rect.y0, rect.x0 + chars_width * 6, rect.y1)
+            page.add_redact_annot(redact_rect, fill=None)
+        for rect in page.search_for(dob):
+            page.add_redact_annot(rect, fill=None)
+            
+    # 3. Телефон
+    for m in re.finditer(r"(\+7|8)[\s\-\(]*\d{3}[\s\-\)]*\d{3}[\s\-]*\d{2}[\s\-]*\d{2}", text):
+        for rect in page.search_for(m.group()):
+            page.add_redact_annot(rect, fill=None)
+
+def process_rzd(page, state):
+    text = page.get_text()
+    
+    # 1. Паспорт (ПАСПОРТ РФ 6224 6219)
+    for m in re.finditer(r"(?i)ПАСПОРТ\s*РФ[\s:]*(\d{4}\s?\d{6})", text):
+        original_num = m.group(1)
+        for rect in page.search_for(original_num):
+            chars_width = rect.width / len(original_num)
+            redact_rect = pymupdf.Rect(rect.x0, rect.y0, rect.x0 + chars_width * 4, rect.y1)
+            page.add_redact_annot(redact_rect, fill=None)
+
+    # 2. Дата рождения
+    for m in re.finditer(r"\b(\d{1,2}[./-]\d{1,2}[./-]\d{4}).{0,5}RUS\b", text):
+        for rect in page.search_for(m.group(1)):
+            page.add_redact_annot(rect, fill=None)
+            
+    # 3. Боковушка (полностью удаляем вертикальный текст)
+    for block in page.get_text("dict")["blocks"]:
+        if "lines" not in block: continue
+        for line in block["lines"]:
+            if line["dir"] == (0, -1) or line["dir"] == (0, 1):
+                for span in line["spans"]:
+                    rect = pymupdf.Rect(span["bbox"])
+                    page.add_redact_annot(rect, fill=None)
+
+def process_alrosa(page, state):
+    text = page.get_text()
+    
+    # 1. Ищем паспорт (Документ: ПС3207491198) в верхней части
+    for m in re.finditer(r"(?i)(Документ|Паспорт|ПАСПОРТ|ПС)[^\d]{0,20}(\d{10})", text):
+        num = m.group(2)
+        # Запоминаем, что этот паспорт мы уже обработали (оставили 4 цифры)
+        state['seen_passports'].add(num)
+        for rect in page.search_for(num):
+            chars_width = rect.width / 10.0
+            redact_rect = pymupdf.Rect(rect.x0, rect.y0, rect.x0 + chars_width * 6, rect.y1)
+            page.add_redact_annot(redact_rect, fill=None)
+
+    # 2. Передаточные надписи (PSPT ПС/...)
+    # Если этот паспорт мы уже видели выше, то тут стираем его ПОЛНОСТЬЮ
+    for m in re.finditer(r"PSPT\s*ПС/(\d{10})/", text):
+        passport_num = m.group(1)
+        for rect in page.search_for(passport_num):
+            if passport_num in state['seen_passports']:
+                # Стираем полностью
+                page.add_redact_annot(rect, fill=None)
+            else:
+                # Если не видели, оставляем 4 цифры
+                chars_width = rect.width / 10.0
+                redact_rect = pymupdf.Rect(rect.x0, rect.y0, rect.x0 + chars_width * 6, rect.y1)
+                page.add_redact_annot(redact_rect, fill=None)
+
+def process_generic(page, state):
+    text = page.get_text()
+    # Ищем телефоны и даты
+    for m in re.finditer(r"(\+7|8)[\s\-\(]*\d{3}[\s\-\)]*\d{3}[\s\-]*\d{2}[\s\-]*\d{2}", text):
+        for rect in page.search_for(m.group()):
+            page.add_redact_annot(rect, fill=None)
+
 def process_files():
     folder = filedialog.askdirectory(title="Выберите папку с PDF файлами")
     if not folder: return
@@ -28,45 +136,29 @@ def process_files():
             log_text.see(tk.END)
             try:
                 doc = pymupdf.open(in_path)
+                
+                # Стейт для хранения уже найденных паспортов (чтобы не дублировать)
+                state = {'seen_passports': set()}
+                
                 for page in doc:
-                    # Получаем все символы (chars) с их точными координатами
-                    raw_dict = page.get_text("rawdict")
+                    text = page.get_text().lower()
                     
-                    for block in raw_dict["blocks"]:
-                        if "lines" not in block: continue
-                        for line in block["lines"]:
-                            for span in line["spans"]:
-                                # Собираем текст всей строки
-                                text = "".join([char["c"] for char in span["chars"]])
-                                
-                                # 1. Ищем ПАСПОРТ (10 цифр подряд)
-                                # Проверяем, что это именно паспорт (обычно стоит в колонке Документ)
-                                # Паттерн: 10 цифр
-                                if re.fullmatch(r"\d{10}", text.strip()):
-                                    # Это 10 цифр. Стираем первые 6.
-                                    chars = span["chars"]
-                                    if len(chars) >= 6:
-                                        # Берем координаты первых 6 символов
-                                        start_char = chars[0]
-                                        end_char = chars[5]
-                                        
-                                        # Рисуем область для затирания (первые 6 символов)
-                                        rect = pymupdf.Rect(start_char["bbox"][0], start_char["bbox"][1], end_char["bbox"][2], end_char["bbox"][3])
-                                        page.add_redact_annot(rect, fill=None) # Стираем без плашки
-                                
-                                # 2. Ищем ЧЛП (9 цифр подряд)
-                                elif re.fullmatch(r"\d{9}", text.strip()):
-                                    # Это 9 цифр. Стираем первые 5.
-                                    chars = span["chars"]
-                                    if len(chars) >= 5:
-                                        start_char = chars[0]
-                                        end_char = chars[4]
-                                        
-                                        rect = pymupdf.Rect(start_char["bbox"][0], start_char["bbox"][1], end_char["bbox"][2], end_char["bbox"][3])
-                                        page.add_redact_annot(rect, fill=None)
+                    if "s7 airlines" in text or "маршрутная квитанция электронного билета s7" in text:
+                        log_text.insert(tk.END, "  -> Тип: S7\n")
+                        process_s7(page, state)
+                    elif "аэрофлот" in text or "aeroflot" in text:
+                        log_text.insert(tk.END, "  -> Тип: Аэрофлот\n")
+                        process_aeroflot(page, state)
+                    elif "пао ржд" in text or "электронный билет. контрольный купон" in text:
+                        log_text.insert(tk.END, "  -> Тип: РЖД\n")
+                        process_rzd(page, state)
+                    elif "альянс авиа" in text or "алроса" in text:
+                        log_text.insert(tk.END, "  -> Тип: Алроса\n")
+                        process_alrosa(page, state)
+                    else:
+                        log_text.insert(tk.END, "  -> Неизвестный тип\n")
+                        process_generic(page, state)
 
-                    # 🔥 ПРИМЕНЯЕМ УДАЛЕНИЕ
-                    # Важно: apply_redactions с параметром images=0 удаляет только текст, не трогая картинки
                     page.apply_redactions(images=0)
 
                 doc.save(out_path, garbage=4, deflate=True)
@@ -82,13 +174,13 @@ def process_files():
     threading.Thread(target=worker, daemon=True).start()
 
 root = tk.Tk()
-root.title("PII Redactor")
-root.geometry("500x400")
-tk.Label(root, text="Точное удаление символов", font=("Arial", 14, "bold")).pack(pady=10)
+root.title("PII Redactor (Smart)")
+root.geometry("500x450")
+tk.Label(root, text="Умное обезличивание", font=("Arial", 14, "bold")).pack(pady=10)
 btn = tk.Button(root, text="Выбрать папку и обработать", font=("Arial", 12), bg="#4CAF50", fg="white", command=process_files)
 btn.pack(pady=15, ipadx=10, ipady=5)
 progress = ttk.Progressbar(root, orient="horizontal", length=400, mode="determinate")
 progress.pack(pady=10)
-log_text = tk.Text(root, height=10, width=60)
+log_text = tk.Text(root, height=12, width=60)
 log_text.pack(pady=10)
 root.mainloop()
