@@ -6,37 +6,35 @@ import os
 import threading
 import time
 
+# --- ФУНКЦИИ ОБРАБОТКИ ---
+
 def process_s7(page, state):
     raw_dict = page.get_text("rawdict")
     for block in raw_dict["blocks"]:
         if "lines" not in block: continue
         for line in block["lines"]:
             for span in line["spans"]:
-                # Убираем пробелы для проверки
-                text = "".join([char["c"] for char in span["chars"]]).replace(" ", "").strip()
+                # Собираем только цифры
+                digits = [c for c in span["chars"] if c["c"].isdigit()]
+                text_digits = "".join([c["c"] for c in digits])
                 
-                # Игнорируем 13-значные числа (номера билетов)
-                if len(text) == 13 and text.isdigit():
+                # Игнорируем 13-значные номера билетов
+                if len(text_digits) == 13:
                     continue
                     
                 # Паспорт (10 цифр) и ЧЛП (9 цифр)
-                if (len(text) == 10 and text.isdigit()) or (len(text) == 9 and text.isdigit()):
-                    chars = span["chars"]
-                    if len(chars) >= 4:
-                        # Находим координаты для стирания (все, кроме 4 последних)
-                        # Берем реальные индексы символов с учетом возможных пробелов
-                        digits_indices = [i for i, c in enumerate(chars) if c["c"].isdigit()]
-                        if len(digits_indices) >= 4:
-                            start_idx = digits_indices[0]
-                            end_idx = digits_indices[-4]  # Индекс 4-го символа с конца
-                            
-                            rect = pymupdf.Rect(
-                                chars[start_idx]["bbox"][0], 
-                                chars[start_idx]["bbox"][1], 
-                                chars[end_idx]["bbox"][2], 
-                                chars[end_idx]["bbox"][3]
-                            )
-                            page.add_redact_annot(rect, fill=None)
+                if len(text_digits) in [9, 10]:
+                    if len(digits) > 4:
+                        start_char = digits[0]
+                        end_char = digits[-(5)] 
+                        
+                        rect = pymupdf.Rect(
+                            start_char["bbox"][0], 
+                            start_char["bbox"][1], 
+                            end_char["bbox"][2], 
+                            end_char["bbox"][3]
+                        )
+                        page.add_redact_annot(rect, fill=None)
 
 def process_aeroflot(page, state):
     text = page.get_text()
@@ -100,25 +98,31 @@ def process_rzd(page, state):
 def process_alrosa(page, state):
     text = page.get_text()
     
-    # 1. ВЕРХНИЙ БЛОК - ЧЕРНАЯ ПЛАШКА ТОЛЬКО НА ПЕРВЫЕ 6 ЦИФР
+    # 1. ВЕРХНИЙ БЛОК - СТИРАЕМ ПЕРВЫЕ 6 ЦИФР И ВСТАВЛЯЕМ ******
     for m in re.finditer(r"(?i)(Документ|Паспорт|ПАСПОРТ|ПС)[^\d]{0,20}(\d{10})", text):
         num = m.group(2)
         state['seen_passports'].add(num) 
         for rect in page.search_for(num):
             chars_width = rect.width / 10.0
             redact_rect = pymupdf.Rect(rect.x0, rect.y0, rect.x0 + chars_width * 6, rect.y1)
-            page.add_redact_annot(redact_rect, fill=(0, 0, 0))
+            
+            # Выжигаем первые 6 символов
+            page.add_redact_annot(redact_rect, fill=None)
+            
+            # Вписываем звездочки черным цветом (вместо удаленного текста)
+            font_size = rect.height * 0.8
+            page.insert_text(
+                (rect.x0, rect.y1 - (rect.height * 0.2)), 
+                "******", 
+                color=(0, 0, 0), 
+                fontsize=font_size
+            )
 
-    # 2. НИЖНИЙ БЛОК (Передаточные надписи) - УДАЛЯЕМ
+    # 2. НИЖНИЙ БЛОК (Передаточные надписи) - УДАЛЯЕМ ПОЛНОСТЬЮ
     for m in re.finditer(r"PSPT\s*ПС/(\d{10})/", text):
         passport_num = m.group(1)
         for rect in page.search_for(passport_num):
-            if passport_num in state['seen_passports']:
-                page.add_redact_annot(rect, fill=None)
-            else:
-                chars_width = rect.width / 10.0
-                redact_rect = pymupdf.Rect(rect.x0, rect.y0, rect.x0 + chars_width * 6, rect.y1)
-                page.add_redact_annot(redact_rect, fill=(0, 0, 0))
+            page.add_redact_annot(rect, fill=None)
 
 def process_generic(page, state):
     text = page.get_text()
@@ -171,6 +175,7 @@ def process_files():
                     else:
                         process_generic(page, state)
 
+                    # ПРИМЕНЯЕМ УДАЛЕНИЕ (images=0 чтобы не задеть картинки на фоне)
                     page.apply_redactions(images=0)
 
                 doc.save(out_path, garbage=4, deflate=True)
@@ -188,6 +193,7 @@ def process_files():
 
     threading.Thread(target=worker, daemon=True).start()
 
+# --- ИНТЕРФЕЙС ---
 def setup_styles():
     style = ttk.Style()
     style.theme_use('clam')
@@ -206,7 +212,7 @@ def setup_styles():
 def create_ui():
     global root, btn, progress, log_text
     root = tk.Tk()
-    root.title("PII Redactor - Обезличивание билетов")
+    root.title("PII Redactor - Безопасное удаление")
     root.geometry("550x600")
     setup_styles()
 
