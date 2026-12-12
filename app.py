@@ -6,10 +6,9 @@ import os
 import threading
 import time
 
-# --- ПОИСК ФИО (ДЛЯ НАЗВАНИЯ ФАЙЛА) ---
+# --- ПОИСК ФИО ---
 def get_passenger_name(page):
     text = page.get_text()
-    # 1. Ищем по ключевым словам
     patterns = [
         r"(?i)Пассажир[s]?[\s:\n]*([А-ЯЁA-Z][А-ЯЁA-Zа-яёa-z\s\-/]+)",
         r"(?i)Name of passenger[\s:\n]*([А-ЯЁA-Z][А-ЯЁA-Zа-яёa-z\s\-/]+)",
@@ -24,7 +23,6 @@ def get_passenger_name(page):
             if len(name) > 3:
                 return name.replace(" ", "_")
     
-    # 2. Ищем любую строку, похожую на ФИО
     lines = text.split('\n')
     for line in lines:
         line = line.strip()
@@ -37,7 +35,6 @@ def get_passenger_name(page):
                 if len(name) > 5:
                     return name.replace(" ", "_")
 
-    # 3. Запасной вариант: самое крупное слово
     blocks = page.get_text("dict")["blocks"]
     max_size = 0
     name = "Unknown"
@@ -136,7 +133,7 @@ def process_alians(page, state):
                 page.add_redact_annot(pymupdf.Rect(rect.x0, rect.y0, rect.x0 + char_w*6, rect.y1), fill=None)
             else:
                 page.add_redact_annot(rect, fill=None)
-                
+
     # 2. Ищем 4 цифры, которые стоят ОТДЕЛЬНОЙ СТРОКОЙ (как 0845 под ФИО)
     lines = page.get_text().split('\n')
     for line in lines:
@@ -145,8 +142,43 @@ def process_alians(page, state):
             if not (1900 < int(line) < 2100):
                 for rect in page.search_for(line):
                     page.add_redact_annot(rect, fill=None)
-                
-    # 3. НИЖНИЙ БЛОК: P .../DOB (4-10 цифр)
+
+    # 3. ВЕРХНИЙ БЛОК: Ищем 4/10 цифр в одной строке с ФИО (например, 8724056704)
+    raw_dict = page.get_text("rawdict")
+    for block in raw_dict["blocks"]:
+        if "lines" not in block: continue
+        for line in block["lines"]:
+            line_text = "".join([span["text"] for span in line["spans"]])
+            if re.search(r"[А-ЯЁA-Z]{3,}", line_text) and not any(w in line_text.lower() for w in ["альянс", "авиа", "квитанция", "билет", "пассажир", "северсталь"]):
+                for span in line["spans"]:
+                    digits = [c for c in span["chars"] if c["c"].isdigit()]
+                    text_digits = "".join([c["c"] for c in digits])
+                    
+                    if len(text_digits) == 4 and not (1900 < int(text_digits) < 2100):
+                        page.add_redact_annot(pymupdf.Rect(span["bbox"]), fill=None)
+                    elif len(text_digits) == 10:
+                        start_idx = max(0, text.find(text_digits) - 30)
+                        context = text[start_idx:start_idx+50].lower()
+                        if "инн" not in context and "билет" not in context and "кпп" not in context:
+                            rect = pymupdf.Rect(
+                                digits[0]["bbox"][0], digits[0]["bbox"][1], 
+                                digits[-(5)]["bbox"][2], digits[-(5)]["bbox"][3]
+                            )
+                            page.add_redact_annot(rect, fill=None)
+
+    # 4. НИЖНИЙ БЛОК: P .../DOB или P .../ Дата
+    for m in re.finditer(r"P\s*(\d{4,10})\s*/\s*(\d{2}[A-Z]{3}\d{2,4}|\d{1,2}[./-]\d{1,2}[./-]\d{2,4})", text):
+        passport = m.group(1)
+        date_str = m.group(2)
+        for rect in page.search_for(passport):
+            char_w = rect.width / len(passport)
+            if len(passport) >= 10:
+                page.add_redact_annot(pymupdf.Rect(rect.x0, rect.y0, rect.x0 + char_w*6, rect.y1), fill=None)
+            else:
+                page.add_redact_annot(rect, fill=None)
+        for rect in page.search_for(date_str):
+            page.add_redact_annot(rect, fill=None)
+            
     for m in re.finditer(r"P\s*(\d{4,10})\s*/\s*DOB", text):
         passport = m.group(1)
         for rect in page.search_for(passport):
