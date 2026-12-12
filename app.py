@@ -14,7 +14,6 @@ def process_s7(page, state):
         if "lines" not in block: continue
         for line in block["lines"]:
             for span in line["spans"]:
-                # Собираем только цифры
                 digits = [c for c in span["chars"] if c["c"].isdigit()]
                 text_digits = "".join([c["c"] for c in digits])
                 
@@ -76,7 +75,7 @@ def process_rzd(page, state):
             redact_rect = pymupdf.Rect(rect.x0, rect.y0, rect.x0 + chars_width * (len(clean_num) - 4), rect.y1)
             page.add_redact_annot(redact_rect, fill=None)
 
-    # 2. Дата рождения (стираем только дату, буквы М/Ж не трогаем)
+    # 2. Дата рождения
     for m in re.finditer(r"\b(\d{1,2}[./-]\d{1,2}[./-]\d{4})\b", text):
         date_str = m.group(1)
         for rect in page.search_for(date_str):
@@ -86,7 +85,7 @@ def process_rzd(page, state):
     for rect in page.search_for("RUS"):
         page.add_redact_annot(rect, fill=None)
 
-    # 4. Боковушка (вертикальный текст) - удаляем полностью
+    # 4. Боковушка
     for block in page.get_text("dict")["blocks"]:
         if "lines" not in block: continue
         for line in block["lines"]:
@@ -98,31 +97,25 @@ def process_rzd(page, state):
 def process_alrosa(page, state):
     text = page.get_text()
     
-    # 1. ВЕРХНИЙ БЛОК - СТИРАЕМ ПЕРВЫЕ 6 ЦИФР И ВСТАВЛЯЕМ ******
+    # 1. ВЕРХНИЙ БЛОК (Документ) - ЧЕРНАЯ ПЛАШКА БЕЗ ВЫЖИГАНИЯ
     for m in re.finditer(r"(?i)(Документ|Паспорт|ПАСПОРТ|ПС)[^\d]{0,20}(\d{10})", text):
         num = m.group(2)
         state['seen_passports'].add(num) 
         for rect in page.search_for(num):
             chars_width = rect.width / 10.0
-            redact_rect = pymupdf.Rect(rect.x0, rect.y0, rect.x0 + chars_width * 6, rect.y1)
+            # Рисуем черный прямоугольник поверх первых 6 цифр (draw_rect)
+            draw_rect = pymupdf.Rect(rect.x0, rect.y0, rect.x0 + chars_width * 6, rect.y1)
+            page.draw_rect(draw_rect, color=(0, 0, 0), fill=(0, 0, 0))
             
-            # Выжигаем первые 6 символов
-            page.add_redact_annot(redact_rect, fill=None)
+            # Вписываем черный текст (по желанию) или оставляем пустое место
             
-            # Вписываем звездочки черным цветом (вместо удаленного текста)
-            font_size = rect.height * 0.8
-            page.insert_text(
-                (rect.x0, rect.y1 - (rect.height * 0.2)), 
-                "******", 
-                color=(0, 0, 0), 
-                fontsize=font_size
-            )
-
-    # 2. НИЖНИЙ БЛОК (Передаточные надписи) - УДАЛЯЕМ ПОЛНОСТЬЮ
+    # 2. НИЖНИЙ БЛОК (Передаточные надписи) - ВЫЖИГАЕМ
     for m in re.finditer(r"PSPT\s*ПС/(\d{10})/", text):
         passport_num = m.group(1)
         for rect in page.search_for(passport_num):
-            page.add_redact_annot(rect, fill=None)
+            chars_width = rect.width / 10.0
+            redact_rect = pymupdf.Rect(rect.x0, rect.y0, rect.x0 + chars_width * 6, rect.y1)
+            page.add_redact_annot(redact_rect, fill=None)
 
 def process_generic(page, state):
     text = page.get_text()
@@ -175,7 +168,8 @@ def process_files():
                     else:
                         process_generic(page, state)
 
-                    # ПРИМЕНЯЕМ УДАЛЕНИЕ (images=0 чтобы не задеть картинки на фоне)
+                    # ПРИМЕНЯЕМ ТОЛЬКО УДАЛЕНИЕ ТЕКСТА (images=0)
+                    # draw_rect сработает автоматически при сохранении
                     page.apply_redactions(images=0)
 
                 doc.save(out_path, garbage=4, deflate=True)
