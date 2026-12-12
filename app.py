@@ -50,7 +50,86 @@ def get_passenger_name(page):
     name = re.sub(r'[^А-Яа-яЁёA-Za-z\s]', '', name).strip()
     return name.replace(" ", "_") if name else "Unknown"
 
-# --- СТАРЫЕ ПРАВИЛА (S7, АЭРОФЛОТ, РЖД) ---
+# --- ЛОГИКА ОБРАБОТКИ: ALIANS (УМНЫЙ РОУТЕР) ---
+def process_alians(page, state):
+    text = page.get_text().lower()
+    
+    # 1. АЛЬЯНС + АЭРОФЛОТ (ищем P.../DOB...)
+    if "аэрофлот" in text:
+        for m in re.finditer(r"(?i)(Документ|Паспорт|ПАСПОРТ|ПС)[^\d]{0,20}(\d{10})", text):
+            num = m.group(2)
+            for rect in page.search_for(num):
+                char_w = rect.width / 10.0
+                page.add_redact_annot(pymupdf.Rect(rect.x0, rect.y0, rect.x0 + char_w*6, rect.y1), fill=None)
+        for m in re.finditer(r"P(\d{10})/DOB(\d{2}[A-Z]{3}\d{2,4})", text):
+            passport, dob = m.group(1), m.group(2)
+            for rect in page.search_for(passport):
+                char_w = rect.width / 10.0
+                page.add_redact_annot(pymupdf.Rect(rect.x0, rect.y0, rect.x0 + char_w*6, rect.y1), fill=None)
+            for rect in page.search_for(dob):
+                page.add_redact_annot(rect, fill=None)
+
+    # 2. АЛЬЯНС + S7
+    elif "s7" in text:
+        raw_dict = page.get_text("rawdict")
+        for block in raw_dict["blocks"]:
+            if "lines" not in block: continue
+            for line in block["lines"]:
+                for span in line["spans"]:
+                    digits = [c for c in span["chars"] if c["c"].isdigit()]
+                    text_digits = "".join([c["c"] for c in digits])
+                    if len(text_digits) == 10:
+                        if len(digits) > 4:
+                            rect = pymupdf.Rect(
+                                digits[0]["bbox"][0], digits[0]["bbox"][1], 
+                                digits[-(5)]["bbox"][2], digits[-(5)]["bbox"][3]
+                            )
+                            page.add_redact_annot(rect, fill=None)
+                            
+    # 3. АЛЬЯНС + СЕВЕРСТАЛЬ / ЮТЭЙР / ДРУГИЕ
+    else:
+        for m in re.finditer(r"\(ПАСПОРТ\s*(\d{4}\s?\d{6}|\d{10})\)", text):
+            num_raw = m.group(1)
+            for rect in page.search_for(num_raw):
+                char_w = rect.width / len(num_raw)
+                page.add_redact_annot(pymupdf.Rect(rect.x0, rect.y0, rect.x0 + char_w*(len(num_raw)-4), rect.y1), fill=None)
+
+        for m in re.finditer(r"PSPT\s*(ПС|ДОК)\s*/\s*(\d{4,10})", text):
+            num_raw = m.group(2)
+            for rect in page.search_for(num_raw):
+                char_w = rect.width / len(num_raw)
+                page.add_redact_annot(pymupdf.Rect(rect.x0, rect.y0, rect.x0 + char_w*(len(num_raw)-4), rect.y1), fill=None)
+
+        for m in re.finditer(r"/ПС[\s]?(\d{4,10})/", text):
+            num_raw = m.group(1)
+            for rect in page.search_for(num_raw):
+                char_w = rect.width / len(num_raw)
+                page.add_redact_annot(pymupdf.Rect(rect.x0, rect.y0, rect.x0 + char_w*(len(num_raw)-4), rect.y1), fill=None)
+
+        for m in re.finditer(r"ПС\s*(\d{4,6})", text):
+            num = m.group(1)
+            for rect in page.search_for(num):
+                page.add_redact_annot(rect, fill=None)
+
+        raw_dict = page.get_text("rawdict")
+        for block in raw_dict["blocks"]:
+            if "lines" not in block: continue
+            for line in block["lines"]:
+                for span in line["spans"]:
+                    digits = [c for c in span["chars"] if c["c"].isdigit()]
+                    text_digits = "".join([c["c"] for c in digits])
+                    if len(text_digits) == 10:
+                        start_idx = max(0, text.find(text_digits) - 30)
+                        context = text[start_idx:start_idx+50].lower()
+                        if "инн" not in context and "билет" not in context and "кпп" not in context:
+                            if len(digits) > 4:
+                                rect = pymupdf.Rect(
+                                    digits[0]["bbox"][0], digits[0]["bbox"][1], 
+                                    digits[-(5)]["bbox"][2], digits[-(5)]["bbox"][3]
+                                )
+                                page.add_redact_annot(rect, fill=None)
+
+# --- ЛОГИКА ОБРАБОТКИ: S7, АЭРОФЛОТ, РЖД ---
 
 def process_s7(page, state):
     raw_dict = page.get_text("rawdict")
@@ -68,21 +147,18 @@ def process_s7(page, state):
 
 def process_aeroflot(page, state):
     text = page.get_text()
-    # Верхний блок
     for m in re.finditer(r"(?i)(Документ|Паспорт|ПАСПОРТ|ПС)[^\d]{0,20}(\d{10})", text):
         num = m.group(2)
         for rect in page.search_for(num):
             char_w = rect.width / 10.0
             page.add_redact_annot(pymupdf.Rect(rect.x0, rect.y0, rect.x0 + char_w*6, rect.y1), fill=None)
-    
-    # Бонусы
+            
     for m in re.finditer(r"(?i)(Bonus|Бонус)[^\d]{0,20}(\d{4,})", text):
         num = m.group(2)
         for rect in page.search_for(num):
             char_w = rect.width / len(num)
             page.add_redact_annot(pymupdf.Rect(rect.x0, rect.y0, rect.x0 + char_w*(len(num)-4), rect.y1), fill=None)
             
-    # Нижняя строка (P.../DOB...)
     for m in re.finditer(r"P(\d{10})/DOB(\d{2}[A-Z]{3}\d{2,4})", text):
         passport, dob = m.group(1), m.group(2)
         for rect in page.search_for(passport):
@@ -90,16 +166,9 @@ def process_aeroflot(page, state):
             page.add_redact_annot(pymupdf.Rect(rect.x0, rect.y0, rect.x0 + char_w*6, rect.y1), fill=None)
         for rect in page.search_for(dob):
             page.add_redact_annot(rect, fill=None)
-            
-    # Нижняя строка (P/xxxx/...)
-    for m in re.finditer(r"P/(\d{4})/\d+", text):
-        dob_str = m.group(1)
-        for rect in page.search_for(dob_str):
-            page.add_redact_annot(rect, fill=None)
 
 def process_rzd(page, state):
     text = page.get_text()
-    # Паспорт
     for m in re.finditer(r"(?i)ПАСПОРТ\s*РФ[\s:]*(\d{4}\s?\d{6})", text):
         original_num = m.group(1)
         clean_num = original_num.replace(" ", "")
@@ -107,7 +176,6 @@ def process_rzd(page, state):
             chars_width = rect.width / len(clean_num)
             page.add_redact_annot(pymupdf.Rect(rect.x0, rect.y0, rect.x0 + chars_width * (len(clean_num) - 4), rect.y1), fill=None)
 
-    # Дата рождения
     for m in re.finditer(r"\b(\d{1,2}[./-]\d{1,2}[./-]\d{4})\b", text):
         date_str = m.group(1)
         start_idx = max(0, m.start() - 30)
@@ -117,7 +185,6 @@ def process_rzd(page, state):
             for rect in page.search_for(date_str):
                 page.add_redact_annot(rect, fill=None)
 
-    # Сумма к возврату
     for m in re.finditer(r"(?i)(Сумма к возврату|Amount to be returned)[^\d]{0,20}(\d+)", text):
         for rect in page.search_for(m.group(2)):
             page.add_redact_annot(rect, fill=None)
@@ -125,7 +192,6 @@ def process_rzd(page, state):
     for rect in page.search_for("RUS"):
         page.add_redact_annot(rect, fill=None)
 
-    # Боковушка
     for block in page.get_text("dict")["blocks"]:
         if "lines" not in block: continue
         for line in block["lines"]:
@@ -133,56 +199,7 @@ def process_rzd(page, state):
                 for span in line["spans"]:
                     page.add_redact_annot(pymupdf.Rect(span["bbox"]), fill=None)
 
-# --- НОВЫЕ ПРАВИЛА (АЛЬЯНС И ДРУГИЕ) ---
-
-def process_alians(page, state):
-    text = page.get_text()
-    
-    # 1. Скобки (ПАСПОРТ...)
-    for m in re.finditer(r"\(ПАСПОРТ\s*(\d{4}\s?\d{6}|\d{10})\)", text):
-        num_raw = m.group(1)
-        for rect in page.search_for(num_raw):
-            char_w = rect.width / len(num_raw)
-            page.add_redact_annot(pymupdf.Rect(rect.x0, rect.y0, rect.x0 + char_w*(len(num_raw)-4), rect.y1), fill=None)
-
-    # 2. В передаточных /ПС.../
-    for m in re.finditer(r"PSPT\s*ПС/(\d{4}\s?\d{6}|\d{10})/", text):
-        num_raw = m.group(1)
-        for rect in page.search_for(num_raw):
-            char_w = rect.width / len(num_raw)
-            page.add_redact_annot(pymupdf.Rect(rect.x0, rect.y0, rect.x0 + char_w*(len(num_raw)-4), rect.y1), fill=None)
-
-    # 3. Ищем просто 10 цифр подряд (если это не ИНН, не билет и не КПП)
-    raw_dict = page.get_text("rawdict")
-    for block in raw_dict["blocks"]:
-        if "lines" not in block: continue
-        for line in block["lines"]:
-            for span in line["spans"]:
-                digits = [c for c in span["chars"] if c["c"].isdigit()]
-                text_digits = "".join([c["c"] for c in digits])
-                
-                if len(text_digits) == 10:
-                    start_idx = max(0, text.find(text_digits) - 30)
-                    context = text[start_idx:start_idx+50].lower()
-                    if "инн" not in context and "билет" not in context and "кпп" not in context:
-                        if len(digits) > 4:
-                            rect = pymupdf.Rect(
-                                digits[0]["bbox"][0], digits[0]["bbox"][1], 
-                                digits[-(5)]["bbox"][2], digits[-(5)]["bbox"][3]
-                            )
-                            page.add_redact_annot(rect, fill=None)
-
-    # 4. Чистим дату рождения в бланках Альянса
-    for m in re.finditer(r"\b(\d{1,2}[./-]\d{1,2}[./-]\d{4})\b", text):
-        date_str = m.group(1)
-        start_idx = max(0, m.start() - 30)
-        end_idx = min(len(text), m.end() + 30)
-        context = text[start_idx:end_idx].lower()
-        if "рожд" in context or "rus" in context:
-            for rect in page.search_for(date_str):
-                page.add_redact_annot(rect, fill=None)
-
-# --- ОСНОВНАЯ ЛОГИКА ---
+# --- ГЛАВНАЯ ЛОГИКА ---
 
 def process_files():
     folder = filedialog.askdirectory(title="Выберите папку с PDF")
@@ -221,23 +238,19 @@ def process_files():
                 for page in doc:
                     text = page.get_text().lower()
                     
-                    # Вызов правил по типу
-                    if "s7 airlines" in text or "s7" in text:
+                    # 🚀 РОУТЕР (Приоритет у Альянса, если он есть в тексте)
+                    if "альянс авиа" in text or "агентство делового туризма" in text or "северсталь" in text:
+                        process_alians(page, state)
+                    elif "s7 airlines" in text:
                         process_s7(page, state)
-                    elif "аэрофлот" in text or "aeroflot" in text:
+                    elif "аэрофлот" in text:
                         process_aeroflot(page, state)
                     elif "пао ржд" in text or "контрольный купон" in text:
                         process_rzd(page, state)
-                    
-                    # Правила для Альянса применяем, если это Альянс или если нашли признаки
-                    if "альянс авиа" in text or "alfa" in text or "северсталь" in text:
-                        process_alians(page, state)
                     else:
-                        # Если это не Альянс, всё равно вызываем process_alians для подстраховки
-                        # (вдруг там паспорт в скобках)
+                        # Если не распознали, пробуем Альянс (он самый хитрый)
                         process_alians(page, state)
                     
-                    # Телефоны
                     for m in re.finditer(r"(\+7|8)[\s\-\(]*\d{3}[\s\-\)]*\d{3}[\s\-]*\d{2}[\s\-]*\d{2}", page.get_text()):
                         for rect in page.search_for(m.group()):
                             page.add_redact_annot(rect, fill=None)
