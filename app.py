@@ -6,6 +6,57 @@ import os
 import threading
 import time
 
+# --- ПОИСК ФИО (УМНЫЙ) ---
+def get_passenger_name(page):
+    text = page.get_text()
+    
+    # 1. Ищем по ключевым словам-якорям
+    patterns = [
+        r"(?i)Пассажир[s]?[\s:\n]*([А-ЯЁA-Z][А-ЯЁA-Zа-яёa-z\s\-/]+)",
+        r"(?i)Name of passenger[\s:\n]*([А-ЯЁA-Z][А-ЯЁA-Zа-яёa-z\s\-/]+)",
+        r"(?i)Фамилия пассажира[\s:\n]*([А-ЯЁA-Z][А-ЯЁA-Zа-яёa-z\s\-/]+)",
+        r"(?i)Фамилия Имя[\s:\n]*([А-ЯЁA-Z][А-ЯЁA-Zа-яёa-z\s\-/]+)"
+    ]
+    
+    for pattern in patterns:
+        match = re.search(pattern, text)
+        if match:
+            name = match.group(1).strip()
+            name = name.split('\n')[0] # Обрезаем по первой строке
+            name = re.sub(r'[^А-Яа-яЁёA-Za-z\s_\-]', '', name).strip()
+            if len(name) > 3:
+                return name.replace(" ", "_")
+    
+    # 2. Ищем любую строку, похожую на ФИО (2-3 слова с заглавной буквы)
+    lines = text.split('\n')
+    for line in lines:
+        line = line.strip()
+        if any(w in line.lower() for w in ["квитанция", "аэрофлот", "s7", "ржд", "альянс", "электронный", "билет", "итого", "сумма", "возврат", "москва", "россия"]):
+            continue
+        
+        words = line.split()
+        if 2 <= len(words) <= 4:
+            if all(w[0].isupper() for w in words if w) and not any(c.isdigit() for c in line):
+                name = re.sub(r'[^А-Яа-яЁёA-Za-z\s]', '', line).strip()
+                if len(name) > 5:
+                    return name.replace(" ", "_")
+
+    # 3. Запасной вариант: самое крупное слово
+    blocks = page.get_text("dict")["blocks"]
+    max_size = 0
+    name = "Unknown"
+    for b in blocks:
+        if "lines" not in b: continue
+        for l in b["lines"]:
+            for s in l["spans"]:
+                t = s["text"].strip()
+                if len(t) > 5 and s["size"] > max_size and re.search(r"[А-Яа-яA-Za-z]", t):
+                    if not any(w in t.lower() for w in ["электронный", "квитанция", "аэрофлот", "s7", "ржд", "альянс", "билет", "пассажир", "итого", "сумма", "возврат"]):
+                        max_size = s["size"]
+                        name = t
+    name = re.sub(r'[^А-Яа-яЁёA-Za-z\s]', '', name).strip()
+    return name.replace(" ", "_") if name else "Unknown"
+
 # --- ФУНКЦИИ ОБРАБОТКИ ---
 
 def process_s7(page, state):
@@ -17,51 +68,60 @@ def process_s7(page, state):
                 digits = [c for c in span["chars"] if c["c"].isdigit()]
                 text_digits = "".join([c["c"] for c in digits])
                 
-                # Игнорируем 13-значные номера билетов
+                # Игнорируем 13-значные (номера билетов)
                 if len(text_digits) == 13:
                     continue
                     
-                # Паспорт (10 цифр) и ЧЛП (9 цифр)
+                # Паспорт (10) и ЧЛП (9)
                 if len(text_digits) in [9, 10]:
                     if len(digits) > 4:
                         start_char = digits[0]
                         end_char = digits[-(5)] 
-                        
                         rect = pymupdf.Rect(
-                            start_char["bbox"][0], 
-                            start_char["bbox"][1], 
-                            end_char["bbox"][2], 
-                            end_char["bbox"][3]
+                            start_char["bbox"][0], start_char["bbox"][1], 
+                            end_char["bbox"][2], end_char["bbox"][3]
                         )
                         page.add_redact_annot(rect, fill=None)
+                # Бонусная карта (длинный номер, оставляем 4)
+                elif len(text_digits) > 10:
+                    start_char = digits[0]
+                    end_char = digits[-(5)]
+                    rect = pymupdf.Rect(
+                        start_char["bbox"][0], start_char["bbox"][1], 
+                        end_char["bbox"][2], end_char["bbox"][3]
+                    )
+                    page.add_redact_annot(rect, fill=None)
 
 def process_aeroflot(page, state):
     text = page.get_text()
+    # Паспорт
     for m in re.finditer(r"(?i)(Документ|Паспорт|ПАСПОРТ|ПС)[^\d]{0,20}(\d{10})", text):
         num = m.group(2)
-        state['seen_passports'].add(num)
         for rect in page.search_for(num):
-            chars_width = rect.width / 10.0
-            redact_rect = pymupdf.Rect(rect.x0, rect.y0, rect.x0 + chars_width * 6, rect.y1)
-            page.add_redact_annot(redact_rect, fill=None)
+            char_w = rect.width / 10.0
+            page.add_redact_annot(pymupdf.Rect(rect.x0, rect.y0, rect.x0 + char_w*6, rect.y1), fill=None)
+            
+    # Бонусная карта (Aeroflot Bonus)
+    for m in re.finditer(r"(?i)(Bonus|Бонус)[^\d]{0,20}(\d{4,})", text):
+        num = m.group(2)
+        for rect in page.search_for(num):
+            char_w = rect.width / len(num)
+            page.add_redact_annot(pymupdf.Rect(rect.x0, rect.y0, rect.x0 + char_w*(len(num)-4), rect.y1), fill=None)
 
-    for m in re.finditer(r"P/(\d{4})/\d+", text):
-        dob_str = m.group(1)
-        for rect in page.search_for(dob_str):
-            page.add_redact_annot(rect, fill=None)
-
-    for m in re.finditer(r"P(\d{10})/DOB(\d{2}[A-Z]{3}\d{2,4})", text):
-        passport, dob = m.group(1), m.group(2)
-        for rect in page.search_for(passport):
-            chars_width = rect.width / 10.0
-            redact_rect = pymupdf.Rect(rect.x0, rect.y0, rect.x0 + chars_width * 6, rect.y1)
-            page.add_redact_annot(redact_rect, fill=None)
-        for rect in page.search_for(dob):
-            page.add_redact_annot(rect, fill=None)
-
-    for m in re.finditer(r"(\+7|8)[\s\-\(]*\d{3}[\s\-\)]*\d{3}[\s\-]*\d{2}[\s\-]*\d{2}", text):
-        for rect in page.search_for(m.group()):
-            page.add_redact_annot(rect, fill=None)
+def process_alians(page, state):
+    text = page.get_text()
+    # Паспорт (ПАСПОРТ...)
+    for m in re.finditer(r"(?i)(ПАСПОРТ|ПС)[^\d]{0,20}(\d{10})", text):
+        num = m.group(2)
+        for rect in page.search_for(num):
+            char_w = rect.width / 10.0
+            page.add_redact_annot(pymupdf.Rect(rect.x0, rect.y0, rect.x0 + char_w*6, rect.y1), fill=None)
+    # В надписях типа /ПС.../
+    for m in re.finditer(r"/ПС[\s]?(\d{10})/", text):
+        num = m.group(1)
+        for rect in page.search_for(num):
+            char_w = rect.width / 10.0
+            page.add_redact_annot(pymupdf.Rect(rect.x0, rect.y0, rect.x0 + char_w*6, rect.y1), fill=None)
 
 def process_rzd(page, state):
     text = page.get_text()
@@ -72,109 +132,94 @@ def process_rzd(page, state):
         clean_num = original_num.replace(" ", "")
         for rect in page.search_for(original_num):
             chars_width = rect.width / len(clean_num)
-            redact_rect = pymupdf.Rect(rect.x0, rect.y0, rect.x0 + chars_width * (len(clean_num) - 4), rect.y1)
-            page.add_redact_annot(redact_rect, fill=None)
+            page.add_redact_annot(pymupdf.Rect(rect.x0, rect.y0, rect.x0 + chars_width * (len(clean_num) - 4), rect.y1), fill=None)
 
-    # 2. Дата рождения
+    # 2. Дата рождения (только даты рядом с RUS или со словом "рожд")
     for m in re.finditer(r"\b(\d{1,2}[./-]\d{1,2}[./-]\d{4})\b", text):
         date_str = m.group(1)
-        for rect in page.search_for(date_str):
+        start_idx = max(0, m.start() - 30)
+        end_idx = min(len(text), m.end() + 30)
+        context = text[start_idx:end_idx].lower()
+        
+        if "рожд" in context or "rus" in context:
+            for rect in page.search_for(date_str):
+                page.add_redact_annot(rect, fill=None)
+
+    # 3. Сумма к возврату (для возвратных бланков)
+    for m in re.finditer(r"(?i)(Сумма к возврату|Amount to be returned)[^\d]{0,20}(\d+)", text):
+        for rect in page.search_for(m.group(2)):
             page.add_redact_annot(rect, fill=None)
-    
-    # 3. Удаляем "RUS"
+
+    # 4. Удаляем "RUS"
     for rect in page.search_for("RUS"):
         page.add_redact_annot(rect, fill=None)
 
-    # 4. Боковушка
+    # 5. Боковушка (вертикальный текст)
     for block in page.get_text("dict")["blocks"]:
         if "lines" not in block: continue
         for line in block["lines"]:
             if line["dir"] == (0, -1) or line["dir"] == (0, 1):
                 for span in line["spans"]:
-                    rect = pymupdf.Rect(span["bbox"])
-                    page.add_redact_annot(rect, fill=None)
+                    page.add_redact_annot(pymupdf.Rect(span["bbox"]), fill=None)
 
-def process_alrosa(page, state):
-    text = page.get_text()
-    
-    # 1. ВЕРХНИЙ БЛОК (Документ) - ЧЕРНАЯ ПЛАШКА БЕЗ ВЫЖИГАНИЯ
-    for m in re.finditer(r"(?i)(Документ|Паспорт|ПАСПОРТ|ПС)[^\d]{0,20}(\d{10})", text):
-        num = m.group(2)
-        state['seen_passports'].add(num) 
-        for rect in page.search_for(num):
-            chars_width = rect.width / 10.0
-            # Рисуем черный прямоугольник поверх первых 6 цифр (draw_rect)
-            draw_rect = pymupdf.Rect(rect.x0, rect.y0, rect.x0 + chars_width * 6, rect.y1)
-            page.draw_rect(draw_rect, color=(0, 0, 0), fill=(0, 0, 0))
-            
-            # Вписываем черный текст (по желанию) или оставляем пустое место
-            
-    # 2. НИЖНИЙ БЛОК (Передаточные надписи) - ВЫЖИГАЕМ
-    for m in re.finditer(r"PSPT\s*ПС/(\d{10})/", text):
-        passport_num = m.group(1)
-        for rect in page.search_for(passport_num):
-            chars_width = rect.width / 10.0
-            redact_rect = pymupdf.Rect(rect.x0, rect.y0, rect.x0 + chars_width * 6, rect.y1)
-            page.add_redact_annot(redact_rect, fill=None)
-
-def process_generic(page, state):
-    text = page.get_text()
-    for m in re.finditer(r"(\+7|8)[\s\-\(]*\d{3}[\s\-\)]*\d{3}[\s\-]*\d{2}[\s\-]*\d{2}", text):
-        for rect in page.search_for(m.group()):
-            page.add_redact_annot(rect, fill=None)
+# --- ОСНОВНАЯ ЛОГИКА ---
 
 def process_files():
-    folder = filedialog.askdirectory(title="Выберите папку с PDF файлами")
+    folder = filedialog.askdirectory(title="Выберите папку с PDF")
     if not folder: return
     
-    out_folder = os.path.join(folder, "Без ПД")
-    if not os.path.exists(out_folder): 
-        os.makedirs(out_folder)
+    out_folder = os.path.join(folder, "Без_ПД")
+    if not os.path.exists(out_folder): os.makedirs(out_folder)
     
     files = [f for f in os.listdir(folder) if f.lower().endswith('.pdf')]
-    if not files:
-        messagebox.showwarning("Внимание", "В папке нет PDF!")
-        return
+    if not files: return
 
     btn.config(state=tk.DISABLED)
     progress['maximum'] = len(files)
     progress['value'] = 0
     log_text.delete(1.0, tk.END)
     
+    name_counts = {}
+
     def worker():
         for idx, filename in enumerate(files):
             in_path = os.path.join(folder, filename)
-            out_path = os.path.join(out_folder, filename)
-            
-            log_text.insert(tk.END, f"Обработка: {filename}...\n")
-            log_text.see(tk.END)
-            root.update_idletasks()
-            
             try:
                 doc = pymupdf.open(in_path)
-                state = {'seen_passports': set()}
+                state = {'seen': set()}
                 
+                # Умный поиск ФИО
+                base_name = get_passenger_name(doc[0]) if doc.page_count > 0 else "Unknown"
+                if base_name in name_counts:
+                    name_counts[base_name] += 1
+                    final_name = f"{base_name}_{name_counts[base_name]}"
+                else:
+                    name_counts[base_name] = 1
+                    final_name = base_name
+                
+                out_path = os.path.join(out_folder, f"{final_name}.pdf")
+
                 for page in doc:
                     text = page.get_text().lower()
-                    
-                    if "s7 airlines" in text or "маршрутная квитанция электронного билета s7" in text:
+                    if "s7 airlines" in text or "s7" in text:
                         process_s7(page, state)
                     elif "аэрофлот" in text or "aeroflot" in text:
                         process_aeroflot(page, state)
-                    elif "пао ржд" in text or "электронный билет. контрольный купон" in text:
+                    elif "альянс авиа" in text:
+                        process_alians(page, state)
+                    elif "пао ржд" in text or "контрольный купон" in text:
                         process_rzd(page, state)
-                    elif "альянс авиа" in text or "алроса" in text:
-                        process_alrosa(page, state)
-                    else:
-                        process_generic(page, state)
+                    
+                    # Телефоны
+                    for m in re.finditer(r"(\+7|8)[\s\-\(]*\d{3}[\s\-\)]*\d{3}[\s\-]*\d{2}[\s\-]*\d{2}", page.get_text()):
+                        for rect in page.search_for(m.group()):
+                            page.add_redact_annot(rect, fill=None)
 
-                    # ПРИМЕНЯЕМ ТОЛЬКО УДАЛЕНИЕ ТЕКСТА (images=0)
-                    # draw_rect сработает автоматически при сохранении
                     page.apply_redactions(images=0)
 
                 doc.save(out_path, garbage=4, deflate=True)
                 doc.close()
-                log_text.insert(tk.END, f"✅ Готово: {filename}\n")
+                log_text.insert(tk.END, f"✅ {filename} -> {final_name}.pdf\n")
             except Exception as e:
                 log_text.insert(tk.END, f"❌ Ошибка {filename}: {str(e)}\n")
             
@@ -183,7 +228,7 @@ def process_files():
             time.sleep(0.05)
             
         btn.config(state=tk.NORMAL)
-        messagebox.showinfo("Успех", f"Обработано файлов: {len(files)}\nРезультаты в папке:\n{out_folder}")
+        messagebox.showinfo("Успех", f"Готово! Файлы в папке:\n{out_folder}")
 
     threading.Thread(target=worker, daemon=True).start()
 
@@ -195,18 +240,17 @@ def setup_styles():
     ACCENT_COLOR = "#89b4fa"
     FG_COLOR = "#cdd6f4"
     BTN_BG = "#313244"
-    BTN_HOVER = "#45475a"
     root.configure(bg=BG_COLOR)
     style.configure("TLabel", background=BG_COLOR, foreground=FG_COLOR, font=("Segoe UI", 10))
     style.configure("Header.TLabel", font=("Segoe UI", 16, "bold"), foreground=ACCENT_COLOR, background=BG_COLOR)
-    style.configure("TButton", background=BTN_BG, foreground=FG_COLOR, borderwidth=0, focusthickness=0, focuscolor='none', padding=10, font=("Segoe UI", 11))
-    style.map("TButton", background=[('active', BTN_HOVER), ('disabled', '#2a2a3a')], foreground=[('disabled', '#666')])
+    style.configure("TButton", background=BTN_BG, foreground=FG_COLOR, borderwidth=0, focusthickness=0, padding=10, font=("Segoe UI", 11))
+    style.map("TButton", background=[('active', "#45475a"), ('disabled', '#2a2a3a')], foreground=[('disabled', '#666')])
     style.configure("TProgressbar", troughcolor=BG_COLOR, background=ACCENT_COLOR, thickness=10)
 
 def create_ui():
     global root, btn, progress, log_text
     root = tk.Tk()
-    root.title("PII Redactor - Безопасное удаление")
+    root.title("PII Redactor - Финальная версия")
     root.geometry("550x600")
     setup_styles()
 
@@ -214,7 +258,7 @@ def create_ui():
     main_frame.pack(expand=True, fill="both")
 
     ttk.Label(main_frame, text="PII Redactor", style="Header.TLabel").pack(pady=(0, 5))
-    ttk.Label(main_frame, text="Умное удаление персональных данных", font=("Segoe UI", 9)).pack(pady=(0, 20))
+    ttk.Label(main_frame, text="Умное удаление данных", font=("Segoe UI", 9)).pack(pady=(0, 20))
 
     btn = ttk.Button(main_frame, text="Выбрать папку с PDF", command=process_files)
     btn.pack(fill="x", pady=10)
@@ -227,8 +271,6 @@ def create_ui():
     
     log_text = tk.Text(log_frame, height=12, bg="#11111b", fg="#a6e3a1", font=("Consolas", 10), borderwidth=0, highlightthickness=0)
     log_text.pack(fill="both", expand=True, padx=10, pady=10)
-
-    ttk.Label(main_frame, text="Работает полностью офлайн", font=("Segoe UI", 8), foreground="#6c7086").pack(pady=(10, 0))
 
     root.mainloop()
 
