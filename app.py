@@ -12,15 +12,31 @@ def process_s7(page, state):
         if "lines" not in block: continue
         for line in block["lines"]:
             for span in line["spans"]:
-                text = "".join([char["c"] for char in span["chars"]]).strip()
-                # Ищем только 10 цифр (паспорт) и 9 цифр (ЧЛП). 
-                # 13 цифр (номер билета) игнорируем.
-                if re.fullmatch(r"\d{10}", text) or re.fullmatch(r"\d{9}", text):
+                # Убираем пробелы для проверки
+                text = "".join([char["c"] for char in span["chars"]]).replace(" ", "").strip()
+                
+                # Игнорируем 13-значные числа (номера билетов)
+                if len(text) == 13 and text.isdigit():
+                    continue
+                    
+                # Паспорт (10 цифр) и ЧЛП (9 цифр)
+                if (len(text) == 10 and text.isdigit()) or (len(text) == 9 and text.isdigit()):
                     chars = span["chars"]
-                    if len(chars) >= 5:
-                        # Стираем все, кроме 4 последних
-                        rect = pymupdf.Rect(chars[0]["bbox"][0], chars[0]["bbox"][1], chars[-5]["bbox"][2], chars[-5]["bbox"][3])
-                        page.add_redact_annot(rect, fill=None)
+                    if len(chars) >= 4:
+                        # Находим координаты для стирания (все, кроме 4 последних)
+                        # Берем реальные индексы символов с учетом возможных пробелов
+                        digits_indices = [i for i, c in enumerate(chars) if c["c"].isdigit()]
+                        if len(digits_indices) >= 4:
+                            start_idx = digits_indices[0]
+                            end_idx = digits_indices[-4]  # Индекс 4-го символа с конца
+                            
+                            rect = pymupdf.Rect(
+                                chars[start_idx]["bbox"][0], 
+                                chars[start_idx]["bbox"][1], 
+                                chars[end_idx]["bbox"][2], 
+                                chars[end_idx]["bbox"][3]
+                            )
+                            page.add_redact_annot(rect, fill=None)
 
 def process_aeroflot(page, state):
     text = page.get_text()
@@ -62,29 +78,17 @@ def process_rzd(page, state):
             redact_rect = pymupdf.Rect(rect.x0, rect.y0, rect.x0 + chars_width * (len(clean_num) - 4), rect.y1)
             page.add_redact_annot(redact_rect, fill=None)
 
-    # 2. Дата рождения
-    date_rects = []
+    # 2. Дата рождения (стираем только дату, буквы М/Ж не трогаем)
     for m in re.finditer(r"\b(\d{1,2}[./-]\d{1,2}[./-]\d{4})\b", text):
         date_str = m.group(1)
         for rect in page.search_for(date_str):
             page.add_redact_annot(rect, fill=None)
-            date_rects.append(rect)
     
     # 3. Удаляем "RUS"
     for rect in page.search_for("RUS"):
         page.add_redact_annot(rect, fill=None)
 
-    # 4. Удаляем одиночные "М" и "Ж" (и англ. F, M) ТОЛЬКО если они стоят СПРАВА от даты на той же строке
-    for word in ["Ж", "М", "F", "M"]:
-        for rect in page.search_for(word):
-            if rect.width < 20: # Одиночная буква
-                for date_rect in date_rects:
-                    # Буква должна быть на той же высоте (Y) И находиться правее (X) начала даты
-                    if abs(rect.y0 - date_rect.y0) < 15 and rect.x0 > date_rect.x0:
-                        page.add_redact_annot(rect, fill=None)
-                        break
-
-    # 5. Боковушка (вертикальный текст) - удаляем полностью
+    # 4. Боковушка (вертикальный текст) - удаляем полностью
     for block in page.get_text("dict")["blocks"]:
         if "lines" not in block: continue
         for line in block["lines"]:
@@ -96,7 +100,7 @@ def process_rzd(page, state):
 def process_alrosa(page, state):
     text = page.get_text()
     
-    # 1. ВЕРХНИЙ БЛОК (Документ) - ЧЕРНАЯ ПЛАШКА + БЕЛЫЙ ТЕКСТ
+    # 1. ВЕРХНИЙ БЛОК - ЧЕРНАЯ ПЛАШКА ТОЛЬКО НА ПЕРВЫЕ 6 ЦИФР
     for m in re.finditer(r"(?i)(Документ|Паспорт|ПАСПОРТ|ПС)[^\d]{0,20}(\d{10})", text):
         num = m.group(2)
         state['seen_passports'].add(num) 
@@ -104,10 +108,6 @@ def process_alrosa(page, state):
             chars_width = rect.width / 10.0
             redact_rect = pymupdf.Rect(rect.x0, rect.y0, rect.x0 + chars_width * 6, rect.y1)
             page.add_redact_annot(redact_rect, fill=(0, 0, 0))
-            
-            # Рисуем белым 4 последние цифры поверх
-            text_x = rect.x0 + chars_width * 6 + 2
-            page.insert_text((text_x, rect.y1 - 2), num[-4:], color=(1, 1, 1), fontsize=9)
 
     # 2. НИЖНИЙ БЛОК (Передаточные надписи) - УДАЛЯЕМ
     for m in re.finditer(r"PSPT\s*ПС/(\d{10})/", text):
@@ -119,7 +119,6 @@ def process_alrosa(page, state):
                 chars_width = rect.width / 10.0
                 redact_rect = pymupdf.Rect(rect.x0, rect.y0, rect.x0 + chars_width * 6, rect.y1)
                 page.add_redact_annot(redact_rect, fill=(0, 0, 0))
-                page.insert_text((rect.x0 + chars_width * 6 + 2, rect.y1 - 2), passport_num[-4:], color=(1, 1, 1), fontsize=9)
 
 def process_generic(page, state):
     text = page.get_text()
@@ -192,15 +191,12 @@ def process_files():
 def setup_styles():
     style = ttk.Style()
     style.theme_use('clam')
-    
     BG_COLOR = "#1e1e2e"
     ACCENT_COLOR = "#89b4fa"
     FG_COLOR = "#cdd6f4"
     BTN_BG = "#313244"
     BTN_HOVER = "#45475a"
-    
     root.configure(bg=BG_COLOR)
-    
     style.configure("TLabel", background=BG_COLOR, foreground=FG_COLOR, font=("Segoe UI", 10))
     style.configure("Header.TLabel", font=("Segoe UI", 16, "bold"), foreground=ACCENT_COLOR, background=BG_COLOR)
     style.configure("TButton", background=BTN_BG, foreground=FG_COLOR, borderwidth=0, focusthickness=0, focuscolor='none', padding=10, font=("Segoe UI", 11))
@@ -209,7 +205,6 @@ def setup_styles():
 
 def create_ui():
     global root, btn, progress, log_text
-
     root = tk.Tk()
     root.title("PII Redactor - Обезличивание билетов")
     root.geometry("550x600")
