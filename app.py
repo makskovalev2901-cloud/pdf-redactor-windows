@@ -6,23 +6,6 @@ import os
 import threading
 import time
 
-# --- ПОИСК ФИО (для лога, не для названия файла) ---
-def get_passenger_name(page):
-    text = page.get_text()
-    patterns = [
-        r"(?i)Пассажир[s]?[\s:\n]*([А-ЯЁA-Z][А-ЯЁA-Zа-яёa-z\s\-/]+)",
-        r"(?i)Name of passenger[\s:\n]*([А-ЯЁA-Z][А-ЯЁA-Zа-яёa-z\s\-/]+)",
-        r"(?i)Фамилия пассажира[\s:\n]*([А-ЯЁA-Z][А-ЯЁA-Zа-яёa-z\s\-/]+)",
-    ]
-    for pattern in patterns:
-        match = re.search(pattern, text)
-        if match:
-            name = match.group(1).strip().split('\n')[0]
-            name = re.sub(r'[^А-Яа-яЁёA-Za-z\s_\-]', '', name).strip()
-            if len(name) > 3:
-                return name.replace(" ", "_")
-    return "Unknown"
-
 # --- ПРАВИЛА ДЛЯ S7 ---
 def process_s7(page, state):
     raw_dict = page.get_text("rawdict")
@@ -100,7 +83,7 @@ def process_aeroflot(page, state):
     for rect in page.search_for("DOB"):
         page.add_redact_annot(rect, fill=None)
 
-# --- ПРАВИЛА ДЛЯ АЛЬЯНСА/ТКП (С РАЗДЕЛЕНИЕМ ПО ПЕРЕВОЗЧИКУ) ---
+# --- ПРАВИЛА ДЛЯ АЛЬЯНСА/ТКП ---
 def process_alians(page, state):
     text = page.get_text().lower()
     
@@ -202,6 +185,7 @@ def process_alians(page, state):
 def process_rzd(page, state):
     text = page.get_text()
     
+    # 1. Паспорт (ПАСПОРТ РФ) - оставляем 4 цифры
     for m in re.finditer(r"(?i)ПАСПОРТ\s*РФ[\s:]*(\d{4}\s?\d{6})", text):
         original_num = m.group(1)
         clean_num = original_num.replace(" ", "")
@@ -209,6 +193,7 @@ def process_rzd(page, state):
             chars_width = rect.width / len(clean_num)
             page.add_redact_annot(pymupdf.Rect(rect.x0, rect.y0, rect.x0 + chars_width * (len(clean_num) - 4), rect.y1), fill=None)
 
+    # 2. Дата рождения (только если RUS или "рожд")
     for m in re.finditer(r"\b(\d{1,2}[./-]\d{1,2}[./-]\d{4})\b", text):
         date_str = m.group(1)
         start_idx = max(0, m.start() - 30)
@@ -218,13 +203,11 @@ def process_rzd(page, state):
             for rect in page.search_for(date_str):
                 page.add_redact_annot(rect, fill=None)
 
-    for m in re.finditer(r"(?i)(Сумма к возврату|Amount to be returned)[^\d]{0,20}(\d+)", text):
-        for rect in page.search_for(m.group(2)):
-            page.add_redact_annot(rect, fill=None)
-
+    # 3. Удаляем "RUS"
     for rect in page.search_for("RUS"):
         page.add_redact_annot(rect, fill=None)
 
+    # 4. Боковушка (вертикальный текст)
     for block in page.get_text("dict")["blocks"]:
         if "lines" not in block: continue
         for line in block["lines"]:
