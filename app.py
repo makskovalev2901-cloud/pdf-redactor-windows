@@ -6,8 +6,6 @@ import os
 import threading
 import time
 
-# --- ФУНКЦИИ ОБРАБОТКИ ---
-
 def process_s7(page, state):
     raw_dict = page.get_text("rawdict")
     for block in raw_dict["blocks"]:
@@ -15,15 +13,13 @@ def process_s7(page, state):
         for line in block["lines"]:
             for span in line["spans"]:
                 text = "".join([char["c"] for char in span["chars"]]).strip()
-                if re.fullmatch(r"\d{10}", text):
-                    chars = span["chars"]
-                    if len(chars) >= 6:
-                        rect = pymupdf.Rect(chars[0]["bbox"][0], chars[0]["bbox"][1], chars[5]["bbox"][2], chars[5]["bbox"][3])
-                        page.add_redact_annot(rect, fill=None)
-                elif re.fullmatch(r"\d{9}", text):
+                # Ищем только 10 цифр (паспорт) и 9 цифр (ЧЛП). 
+                # 13 цифр (номер билета) игнорируем.
+                if re.fullmatch(r"\d{10}", text) or re.fullmatch(r"\d{9}", text):
                     chars = span["chars"]
                     if len(chars) >= 5:
-                        rect = pymupdf.Rect(chars[0]["bbox"][0], chars[0]["bbox"][1], chars[4]["bbox"][2], chars[4]["bbox"][3])
+                        # Стираем все, кроме 4 последних
+                        rect = pymupdf.Rect(chars[0]["bbox"][0], chars[0]["bbox"][1], chars[-5]["bbox"][2], chars[-5]["bbox"][3])
                         page.add_redact_annot(rect, fill=None)
 
 def process_aeroflot(page, state):
@@ -66,7 +62,7 @@ def process_rzd(page, state):
             redact_rect = pymupdf.Rect(rect.x0, rect.y0, rect.x0 + chars_width * (len(clean_num) - 4), rect.y1)
             page.add_redact_annot(redact_rect, fill=None)
 
-    # 2. Дата рождения - ищем дату
+    # 2. Дата рождения
     date_rects = []
     for m in re.finditer(r"\b(\d{1,2}[./-]\d{1,2}[./-]\d{4})\b", text):
         date_str = m.group(1)
@@ -78,16 +74,15 @@ def process_rzd(page, state):
     for rect in page.search_for("RUS"):
         page.add_redact_annot(rect, fill=None)
 
-    # 4. Удаляем одиночные "М" и "Ж" (и англ. F, M) ТОЛЬКО если они на той же линии, что и дата
+    # 4. Удаляем одиночные "М" и "Ж" (и англ. F, M) ТОЛЬКО если они стоят СПРАВА от даты на той же строке
     for word in ["Ж", "М", "F", "M"]:
         for rect in page.search_for(word):
-            # Проверяем, что это одиночная буква (маленькая ширина)
-            if rect.width < 20:
+            if rect.width < 20: # Одиночная буква
                 for date_rect in date_rects:
-                    # Если буква находится на той же высоте (Y), что и дата (погрешность 15 пикселей)
-                    if abs(rect.y0 - date_rect.y0) < 15:
+                    # Буква должна быть на той же высоте (Y) И находиться правее (X) начала даты
+                    if abs(rect.y0 - date_rect.y0) < 15 and rect.x0 > date_rect.x0:
                         page.add_redact_annot(rect, fill=None)
-                        break # Нашли совпадение по высоте, дальше не проверяем
+                        break
 
     # 5. Боковушка (вертикальный текст) - удаляем полностью
     for block in page.get_text("dict")["blocks"]:
@@ -100,7 +95,8 @@ def process_rzd(page, state):
 
 def process_alrosa(page, state):
     text = page.get_text()
-    # 1. ВЕРХНИЙ БЛОК (Документ) - ЧЕРНАЯ ПЛАШКА
+    
+    # 1. ВЕРХНИЙ БЛОК (Документ) - ЧЕРНАЯ ПЛАШКА + БЕЛЫЙ ТЕКСТ
     for m in re.finditer(r"(?i)(Документ|Паспорт|ПАСПОРТ|ПС)[^\d]{0,20}(\d{10})", text):
         num = m.group(2)
         state['seen_passports'].add(num) 
@@ -108,6 +104,10 @@ def process_alrosa(page, state):
             chars_width = rect.width / 10.0
             redact_rect = pymupdf.Rect(rect.x0, rect.y0, rect.x0 + chars_width * 6, rect.y1)
             page.add_redact_annot(redact_rect, fill=(0, 0, 0))
+            
+            # Рисуем белым 4 последние цифры поверх
+            text_x = rect.x0 + chars_width * 6 + 2
+            page.insert_text((text_x, rect.y1 - 2), num[-4:], color=(1, 1, 1), fontsize=9)
 
     # 2. НИЖНИЙ БЛОК (Передаточные надписи) - УДАЛЯЕМ
     for m in re.finditer(r"PSPT\s*ПС/(\d{10})/", text):
@@ -119,6 +119,7 @@ def process_alrosa(page, state):
                 chars_width = rect.width / 10.0
                 redact_rect = pymupdf.Rect(rect.x0, rect.y0, rect.x0 + chars_width * 6, rect.y1)
                 page.add_redact_annot(redact_rect, fill=(0, 0, 0))
+                page.insert_text((rect.x0 + chars_width * 6 + 2, rect.y1 - 2), passport_num[-4:], color=(1, 1, 1), fontsize=9)
 
 def process_generic(page, state):
     text = page.get_text()
@@ -126,7 +127,6 @@ def process_generic(page, state):
         for rect in page.search_for(m.group()):
             page.add_redact_annot(rect, fill=None)
 
-# --- ЛОГИКА ОБРАБОТКИ ---
 def process_files():
     folder = filedialog.askdirectory(title="Выберите папку с PDF файлами")
     if not folder: return
@@ -172,7 +172,6 @@ def process_files():
                     else:
                         process_generic(page, state)
 
-                    # Применяем удаление
                     page.apply_redactions(images=0)
 
                 doc.save(out_path, garbage=4, deflate=True)
@@ -190,7 +189,6 @@ def process_files():
 
     threading.Thread(target=worker, daemon=True).start()
 
-# --- СОВРЕМЕННЫЙ ИНТЕРФЕЙС ---
 def setup_styles():
     style = ttk.Style()
     style.theme_use('clam')
